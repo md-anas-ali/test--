@@ -25,14 +25,37 @@ on:
       audio_url:
         description: "Audio ফাইলের সরাসরি link (ঐচ্ছিক)"
         required: false
-      runner:
-        description: "GPU runner-এর label"
-        default: "gpu"
+
+permissions:
+  contents: read
 
 jobs:
+  wake:
+    name: 1. Wake Colab GPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      runs_on: ${{ steps.wake.outputs.runs_on }}
+      woke: ${{ steps.wake.outputs.woke }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: wake
+        env:
+          GH_TOKEN: ${{ secrets.GPU_RUNNER_PAT }}
+          COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
+          COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
+          COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
+          COLAB_ACCELERATOR: ${{ vars.COLAB_ACCELERATOR }}
+        run: python scripts/wake_gpu_pool.py
+
   video:
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 350
+    name: 3. AI video (Colab GPU)
+    needs: wake
+    runs-on: ${{ fromJSON(needs.wake.outputs.runs_on) }}
+    timeout-minutes: 300
     env:
       SD_COMMIT: 400a53052b71177602590abfb33f8a39829d7d0a
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -56,6 +79,10 @@ jobs:
           echo "MODELS=$HOME/ai-models" >> "$GITHUB_ENV"
           echo "SD_DIR=$HOME/sd-cpp" >> "$GITHUB_ENV"
           df -h "$HOME"
+          # Colab-এর RAM কম, তাই swap (মডেল convert-এর সময় কাজে লাগে)
+          if [ ! -f /swapfile ]; then
+            $SUDO fallocate -l 16G /swapfile && $SUDO chmod 600 /swapfile && $SUDO mkswap /swapfile && $SUDO swapon /swapfile || true
+          fi
 
       - name: Build stable-diffusion.cpp (CUDA)
         run: |
@@ -152,3 +179,22 @@ jobs:
             work/img/*.png
             work/clip/*.mp4
           if-no-files-found: warn
+
+  # Colab idle ভেবে runtime বন্ধ না করে, আর কাজ শেষে runtime মুছে দেয়
+  keepalive:
+    name: Keep Colab runtime busy
+    needs: wake
+    if: startsWith(needs.wake.outputs.woke, 'colab')
+    runs-on: ubuntu-latest
+    timeout-minutes: 310
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
+          COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
+          COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
+        run: python3 scripts/colab_keepalive.py
