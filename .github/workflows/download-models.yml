@@ -1,0 +1,110 @@
+name: Download Models (one time, no GPU)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      MODEL_TAG: ai-video-models-v1
+      SD_COMMIT: 400a53052b71177602590abfb33f8a39829d7d0a
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space, add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af >/dev/null || true
+          sudo fallocate -l 8G /mnt/swap-models && sudo chmod 600 /mnt/swap-models && sudo mkswap /mnt/swap-models && sudo swapon /mnt/swap-models || true
+          df -h /; free -h
+
+      - name: Download, convert and save to Release
+        run: |
+          cat > /tmp/models.py <<'PY'
+          import io, os, shutil, subprocess, sys, urllib.request
+          sys.path.insert(0, "gpu_infra")
+          import release_sync as rs
+
+          HF = "https://huggingface.co/"
+          H = "Comfy-Org/HunyuanVideo_1.5_repackaged/resolve/main/split_files/"
+          FILES = {
+              "flux.gguf": "city96/FLUX.1-schnell-gguf/resolve/main/flux1-schnell-Q4_K_S.gguf",
+              "ae.safetensors": "Comfy-Org/Lumina_Image_2.0_Repackaged/resolve/main/split_files/vae/ae.safetensors",
+              "clip_l.safetensors": "comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors",
+              "t5xxl.safetensors": "comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp8_e4m3fn.safetensors",
+              "hy_vae.safetensors": H + "vae/hunyuanvideo15_vae_fp16.safetensors",
+              "byt5.safetensors": H + "text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "qwen.gguf": "mradermacher/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf",
+          }
+          HY_OUT = "hy_i2v_step_q4.gguf"
+          HY_SRC = H + "diffusion_models/hunyuanvideo1.5_480p_i2v_step_distilled_fp16.safetensors"
+          TOKEN = os.environ.get("HF_TOKEN", "")
+          WORK = os.path.expanduser("~/dl")
+
+          def saved():
+              gh = rs.Gh()
+              rel = gh.release(os.environ["MODEL_TAG"])
+              if not rel:
+                  return set()
+              assets = {a["name"]: a for a in gh.assets(rel)}
+              man = rs.load_manifest(gh, rel, assets)
+              return {k for k, m in man["files"].items() if all(p in assets for p in m["parts"])}
+
+          def curl(path, out):
+              auth = ["-H", "Authorization: Bearer " + TOKEN] if TOKEN else []
+              subprocess.run(["curl", "-fL", "--retry", "5", "-C", "-", *auth, "-o", out, HF + path], check=True)
+
+          def push():
+              subprocess.run([sys.executable, "gpu_infra/release_sync.py", "push-models",
+                              "--tag", os.environ["MODEL_TAG"], "--src", WORK], check=True)
+              shutil.rmtree(WORK)
+              os.makedirs(WORK)
+
+          have = saved()
+          todo = [k for k in [*FILES, HY_OUT] if k not in have]
+          print("Release-এ আছে:", sorted(have), "\nবাকি:", todo, flush=True)
+
+          # আগে সব link পরীক্ষা, ভুল থাকলে শুরুতেই থামবে
+          bad = []
+          for k in todo:
+              p = HY_SRC if k == HY_OUT else FILES[k]
+              auth = ["-H", "Authorization: Bearer " + TOKEN] if TOKEN else []
+              if subprocess.run(["curl", "-sfIL", "-o", "/dev/null", *auth, HF + p]).returncode:
+                  bad.append(p)
+          if bad:
+              sys.exit("এই link গুলো কাজ করছে না:\n" + "\n".join(bad))
+
+          os.makedirs(WORK, exist_ok=True)
+
+          # সবচেয়ে বড় ফাইল আগে, যখন disk খালি
+          if HY_OUT in todo:
+              sd = "/tmp/sd"
+              def run(*c): subprocess.run(c, check=True)
+              run("git", "clone", "https://github.com/leejet/stable-diffusion.cpp", sd)
+              run("git", "-C", sd, "checkout", os.environ["SD_COMMIT"])
+              run("git", "-C", sd, "submodule", "update", "--init", "--recursive")
+              run("cmake", "-S", sd, "-B", sd + "/build", "-DCMAKE_BUILD_TYPE=Release")
+              run("cmake", "--build", sd + "/build", "--target", "sd-cli", "-j4")
+              src = os.path.expanduser("~/hy_fp16.safetensors")
+              curl(HY_SRC, src)
+              run(sd + "/build/bin/sd-cli", "-M", "convert", "-m", src, "--type", "q4_K",
+                  "-o", WORK + "/" + HY_OUT, "-v")
+              os.remove(src)
+              push()
+
+          for name in [k for k in todo if k != HY_OUT]:
+              curl(FILES[name], WORK + "/" + name + ".part")
+              os.rename(WORK + "/" + name + ".part", WORK + "/" + name)
+              push()
+
+          missing = [k for k in [*FILES, HY_OUT] if k not in saved()]
+          sys.exit("বাকি রয়ে গেছে: " + ", ".join(missing) if missing else 0)
+          PY
+          python3 /tmp/models.py
