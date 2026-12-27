@@ -29,9 +29,44 @@ on:
 permissions:
   contents: read
 
+env:
+  SD_COMMIT: 400a53052b71177602590abfb33f8a39829d7d0a
+
 jobs:
+  # Colab-এ build করলে অনেক সময় যায়, তাই GitHub-এর মেশিনে build (একবার, পরে cache)
+  build:
+    name: 1. Build sd-cli
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    timeout-minutes: 180
+    steps:
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: sd-cli
+          key: sd-cli-cuda124-sm75-${{ env.SD_COMMIT }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          apt-get update && apt-get install -y git cmake build-essential
+          git clone https://github.com/leejet/stable-diffusion.cpp /tmp/sd
+          cd /tmp/sd
+          git checkout "$SD_COMMIT"
+          git submodule update --init --recursive
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_NATIVE=OFF \
+            -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
+          cmake --build build --target sd-cli -j"$(nproc)"
+          cp build/bin/sd-cli "$GITHUB_WORKSPACE/sd-cli"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sd-cli
+          path: sd-cli
+          retention-days: 1
+
   wake:
-    name: 1. Wake Colab GPU
+    name: 2. Wake Colab GPU
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
@@ -61,7 +96,6 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       MODEL_TAG: ai-video-models-v1
-      SD_COMMIT: 400a53052b71177602590abfb33f8a39829d7d0a
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       IMAGE_PROMPTS: ${{ inputs.image_prompts }}
       MOTION_PROMPTS: ${{ inputs.motion_prompts }}
@@ -80,8 +114,7 @@ jobs:
           nvidia-smi
           SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
           $SUDO apt-get update
-          $SUDO apt-get install -y git cmake build-essential ffmpeg curl
-          command -v nvcc >/dev/null || $SUDO apt-get install -y nvidia-cuda-toolkit
+          $SUDO apt-get install -y ffmpeg curl
           echo "MODELS=$HOME/ai-models" >> "$GITHUB_ENV"
           echo "SD_DIR=$HOME/sd-cpp" >> "$GITHUB_ENV"
           df -h "$HOME"
@@ -90,16 +123,16 @@ jobs:
             $SUDO fallocate -l 16G /swapfile && $SUDO chmod 600 /swapfile && $SUDO mkswap /swapfile && $SUDO swapon /swapfile || true
           fi
 
-      - name: Build stable-diffusion.cpp (CUDA)
+      - uses: actions/download-artifact@v4
+        with:
+          name: sd-cli
+          path: sdbin
+
+      - name: Check sd-cli on GPU runtime
         run: |
-          if [ ! -x "$SD_DIR/build/bin/sd-cli" ] || [ "$(git -C "$SD_DIR" rev-parse HEAD)" != "$SD_COMMIT" ]; then
-            rm -rf "$SD_DIR"
-            git clone https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
-            git -C "$SD_DIR" checkout "$SD_COMMIT"
-            git -C "$SD_DIR" submodule update --init --recursive
-            cmake -S "$SD_DIR" -B "$SD_DIR/build" -DSD_CUDA=ON -DCMAKE_BUILD_TYPE=Release
-            cmake --build "$SD_DIR/build" -j"$(nproc)"
-          fi
+          mkdir -p "$SD_DIR/build/bin"
+          install -m 755 sdbin/sd-cli "$SD_DIR/build/bin/sd-cli"
+          "$SD_DIR/build/bin/sd-cli" --help >/dev/null
 
       - name: Restore models from Release
         run: |
