@@ -1,0 +1,154 @@
+name: AI Video (FLUX + HunyuanVideo 1.5)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_prompts:
+        description: "ছবির prompt (ইংরেজিতে, একাধিক scene হলে | দিয়ে আলাদা)"
+        required: true
+        default: "2D cut-out illustration of an old farmer standing in a green field, warm morning light"
+      motion_prompts:
+        description: "নড়াচড়ার prompt (| দিয়ে আলাদা; একটা দিলে সব scene-এ লাগবে)"
+        required: true
+        default: "the farmer slowly looks up and smiles, gentle wind moves the crops, slow camera push in"
+      orientation:
+        type: choice
+        options: [portrait, landscape]
+        default: portrait
+      frames:
+        description: "প্রতি clip-এর frame (24fps)"
+        type: choice
+        options: ["25", "49", "73", "97", "121"]
+        default: "49"
+      seed:
+        default: "42"
+      audio_url:
+        description: "Audio ফাইলের সরাসরি link (ঐচ্ছিক)"
+        required: false
+      runner:
+        description: "GPU runner-এর label"
+        default: "gpu"
+
+jobs:
+  video:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    env:
+      SD_COMMIT: 400a53052b71177602590abfb33f8a39829d7d0a
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      IMAGE_PROMPTS: ${{ inputs.image_prompts }}
+      MOTION_PROMPTS: ${{ inputs.motion_prompts }}
+      ORIENTATION: ${{ inputs.orientation }}
+      FRAMES: ${{ inputs.frames }}
+      SEED: ${{ inputs.seed }}
+      AUDIO_URL: ${{ inputs.audio_url }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: GPU, tools, disk check
+        run: |
+          nvidia-smi
+          SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          $SUDO apt-get update
+          $SUDO apt-get install -y git cmake build-essential ffmpeg curl
+          command -v nvcc >/dev/null || $SUDO apt-get install -y nvidia-cuda-toolkit
+          echo "MODELS=$HOME/ai-models" >> "$GITHUB_ENV"
+          echo "SD_DIR=$HOME/sd-cpp" >> "$GITHUB_ENV"
+          df -h "$HOME"
+
+      - name: Build stable-diffusion.cpp (CUDA)
+        run: |
+          if [ ! -x "$SD_DIR/build/bin/sd-cli" ] || [ "$(git -C "$SD_DIR" rev-parse HEAD)" != "$SD_COMMIT" ]; then
+            rm -rf "$SD_DIR"
+            git clone https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
+            git -C "$SD_DIR" checkout "$SD_COMMIT"
+            git -C "$SD_DIR" submodule update --init --recursive
+            cmake -S "$SD_DIR" -B "$SD_DIR/build" -DSD_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$SD_DIR/build" -j"$(nproc)"
+          fi
+
+      - name: Download models
+        run: |
+          mkdir -p "$MODELS"
+          HF=https://huggingface.co
+          AUTH=(); [ -n "$HF_TOKEN" ] && AUTH=(-H "Authorization: Bearer $HF_TOKEN")
+          get() {
+            [ -s "$MODELS/$1" ] && return 0
+            curl -fL --retry 5 -C - "${AUTH[@]}" -o "$MODELS/$1.part" "$HF/$2"
+            mv "$MODELS/$1.part" "$MODELS/$1"
+          }
+          # FLUX.1-schnell Q4_K_S
+          get flux.gguf    city96/FLUX.1-schnell-gguf/resolve/main/flux1-schnell-Q4_K_S.gguf
+          get ae.safetensors Comfy-Org/Lumina_Image_2.0_Repackaged/resolve/main/split_files/vae/ae.safetensors
+          get clip_l.safetensors comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors
+          get t5xxl.safetensors  comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp8_e4m3fn.safetensors
+          # HunyuanVideo 1.5
+          H=Comfy-Org/HunyuanVideo_1.5_repackaged/resolve/main/split_files
+          get hy_vae.safetensors $H/vae/hunyuanvideo15_vae_fp16.safetensors
+          get byt5.safetensors   $H/text_encoders/byt5_small_glyphxl_fp16.safetensors
+          get qwen.gguf mradermacher/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf
+          # step-distilled I2V: fp16 নামিয়ে একবারই Q4_K-তে convert
+          if [ ! -s "$MODELS/hy_i2v_step_q4.gguf" ]; then
+            get hy_fp16.safetensors $H/diffusion_models/hunyuanvideo1.5_480p_i2v_step_distilled_fp16.safetensors
+            "$SD_DIR/build/bin/sd-cli" -M convert -m "$MODELS/hy_fp16.safetensors" \
+              --type q4_K -o "$MODELS/hy_i2v_step_q4.part.gguf" -v
+            mv "$MODELS/hy_i2v_step_q4.part.gguf" "$MODELS/hy_i2v_step_q4.gguf"
+            rm "$MODELS/hy_fp16.safetensors"
+          fi
+
+      - name: Generate images (FLUX)
+        run: |
+          rm -rf work && mkdir -p work/img work/clip
+          IFS='|' read -ra P <<< "${IMAGE_PROMPTS//$'\n'/ }"
+          if [ "$ORIENTATION" = portrait ]; then W=480 H=832; else W=832 H=480; fi
+          for i in "${!P[@]}"; do
+            n=$(printf %03d "$i")
+            "$SD_DIR/build/bin/sd-cli" \
+              --diffusion-model "$MODELS/flux.gguf" --vae "$MODELS/ae.safetensors" \
+              --clip_l "$MODELS/clip_l.safetensors" --t5xxl "$MODELS/t5xxl.safetensors" \
+              -p "${P[$i]}" -W $W -H $H --steps 4 --cfg-scale 1.0 --sampling-method euler \
+              -s $((SEED + i)) --offload-to-cpu --clip-on-cpu --vae-tiling -o "work/img/$n.png"
+          done
+
+      - name: Animate images (HunyuanVideo I2V 480p)
+        run: |
+          IFS='|' read -ra M <<< "${MOTION_PROMPTS//$'\n'/ }"
+          if [ "$ORIENTATION" = portrait ]; then W=480 H=832; else W=832 H=480; fi
+          for img in work/img/*.png; do
+            n=$(basename "$img" .png); i=$((10#$n))
+            "$SD_DIR/build/bin/sd-cli" -M vid_gen \
+              --diffusion-model "$MODELS/hy_i2v_step_q4.gguf" --vae "$MODELS/hy_vae.safetensors" \
+              --llm "$MODELS/qwen.gguf" --t5xxl "$MODELS/byt5.safetensors" \
+              -i "$img" -p "${M[$i]:-${M[0]}}" -W $W -H $H \
+              --video-frames "$FRAMES" --fps 24 --steps 8 --cfg-scale 1.0 --flow-shift 7 \
+              --sampling-method euler -s $((SEED + i)) \
+              --offload-to-cpu --vae-tiling --temporal-tiling -o "work/clip/$n.mp4" -v
+          done
+
+      - name: Upscale, edit, add audio (FFmpeg)
+        run: |
+          if [ "$ORIENTATION" = portrait ]; then OW=1080 OH=1920; else OW=1920 OH=1080; fi
+          for c in work/clip/*.mp4; do echo "file '$PWD/$c'"; done > work/list.txt
+          ffmpeg -y -f concat -safe 0 -i work/list.txt \
+            -vf "scale=$OW:$OH:force_original_aspect_ratio=increase:flags=lanczos,crop=$OW:$OH,unsharp=5:5:0.6,format=yuv420p" \
+            -an -r 24 -c:v libx264 -preset slow -crf 18 work/video.mp4
+          if [ -n "$AUDIO_URL" ]; then
+            curl -fL --retry 3 -o work/audio "$AUDIO_URL"
+            # audio ছোট হলে loop হবে, বড় হলে video-র শেষে কাটা যাবে
+            ffmpeg -y -i work/video.mp4 -stream_loop -1 -i work/audio -map 0:v -map 1:a \
+              -c:v copy -c:a aac -b:a 192k -af loudnorm -shortest -movflags +faststart work/final.mp4
+          else
+            cp work/video.mp4 work/final.mp4
+          fi
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-video-${{ github.run_number }}
+          path: |
+            work/final.mp4
+            work/img/*.png
+            work/clip/*.mp4
+          if-no-files-found: warn
