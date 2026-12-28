@@ -615,8 +615,8 @@ def build_providers() -> list[Provider]:
             "(e.g. a paid/granted GPU flavour) to use it.")
         hf = []
     p = [
-        Provider("modal", 1, split_keys(envs("MODAL_TOKENS")), wake_modal, poll_s=240),
         Provider("colab", 1, (["oauth"] if (envs("COLAB_CLIENT_ID") and envs("COLAB_CLIENT_SECRET") and envs("COLAB_REFRESH_TOKEN")) else []), wake_colab_api, poll_s=360),
+        Provider("modal", 1, split_keys(envs("MODAL_TOKENS")), wake_modal, poll_s=240),
         Provider("huggingface", 1, hf, wake_huggingface, poll_s=420),
         # Kaggle queues + boots a GPU VM: 3-6 minutes is normal, 120 s always gave up too early
         Provider("kaggle", 2, split_keys(envs("KAGGLE_KEYS")), wake_kaggle, poll_s=480),

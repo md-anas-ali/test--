@@ -44,7 +44,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: sd-cli
-          key: sd-cli-cuda124-sm75-${{ env.SD_COMMIT }}
+          key: sd-cli-cuda124-sm60-75-${{ env.SD_COMMIT }}
       - if: steps.cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -54,7 +54,7 @@ jobs:
           git checkout "$SD_COMMIT"
           git submodule update --init --recursive
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_CUDA=ON \
-            -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_NATIVE=OFF \
+            -DCMAKE_CUDA_ARCHITECTURES="60;75" -DGGML_NATIVE=OFF \
             -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
           cmake --build build --target sd-cli -j"$(nproc)"
           cp build/bin/sd-cli "$GITHUB_WORKSPACE/sd-cli"
@@ -65,7 +65,7 @@ jobs:
           retention-days: 1
 
   wake:
-    name: 2. Wake Colab GPU
+    name: 2. Wake GPU
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -84,10 +84,23 @@ jobs:
           COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
           COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
           COLAB_ACCELERATOR: ${{ vars.COLAB_ACCELERATOR }}
+          # backup provider: যার secret নেই সেটি নিজে থেকেই বাদ যাবে
+          MODAL_TOKENS: ${{ secrets.MODAL_TOKENS }}
+          MODAL_GPU: ${{ vars.MODAL_GPU || 'T4' }}
+          KAGGLE_KEYS: ${{ secrets.KAGGLE_KEYS }}
+          LIGHTNING_API_KEYS: ${{ secrets.LIGHTNING_API_KEYS }}
+          LIGHTNING_MACHINE: ${{ vars.LIGHTNING_MACHINE }}
+          SATURN_API_TOKENS: ${{ secrets.SATURN_API_TOKENS }}
+          SATURN_RESOURCE_NAME: ${{ vars.SATURN_RESOURCE_NAME }}
+          PAPERSPACE_API_KEYS: ${{ secrets.PAPERSPACE_API_KEYS }}
+          PAPERSPACE_NOTEBOOK_ID: ${{ vars.PAPERSPACE_NOTEBOOK_ID }}
+          HF_TOKENS: ${{ secrets.HF_TOKENS }}
+          HF_SPACE_HARDWARE: ${{ vars.HF_SPACE_HARDWARE }}
+          CUSTOM_GPU_WAKE_WEBHOOKS: ${{ secrets.CUSTOM_GPU_WAKE_WEBHOOKS }}
         run: python scripts/wake_gpu_pool.py
 
   video:
-    name: 3. AI video (Colab GPU)
+    name: 3. AI video (GPU)
     needs: wake
     runs-on: ${{ fromJSON(needs.wake.outputs.runs_on) }}
     timeout-minutes: 300
@@ -114,7 +127,7 @@ jobs:
           nvidia-smi
           SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
           $SUDO apt-get update
-          $SUDO apt-get install -y ffmpeg curl
+          $SUDO apt-get install -y ffmpeg curl libgomp1
           echo "MODELS=$HOME/ai-models" >> "$GITHUB_ENV"
           echo "SD_DIR=$HOME/sd-cpp" >> "$GITHUB_ENV"
           df -h "$HOME"
